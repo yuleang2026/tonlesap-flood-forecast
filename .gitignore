@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+.ipynb_checkpoints/
+
+# Data & Model Artifacts (large GeoTIFFs, tensors, checkpoints)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+checkpoints/
+*.tif
+*.tiff
+*.npy
+*.npz
+*.pt
+*.pth
+
+# Environment & OS
+.env
+.DS_Store
+Thumbs.db
