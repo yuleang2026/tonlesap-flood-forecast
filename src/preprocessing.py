@@ -224,11 +224,16 @@ def process_geotiff_directory(
             return "test"
         return None
 
-    # ponytail: stream one year at a time with a rolling seq_len buffer and float16 patches
-    # so 30m basin-scale stacks fit in Colab 12 GB RAM (upgrade to Zarr/HDF5 if stride=128 needed).
+    # ponytail: extract strided patches immediately per cycle (float16) instead of buffering
+    # full 30m frames in RAM; keeps peak Colab RAM around ~1.8 GB instead of >12 GB.
     buckets: Dict[str, Dict[str, List[np.ndarray]]] = {
         s: {"X": [], "y": [], "prev_mask": [], "years": []} for s in ("train", "val", "test")
     }
+    grid_coords = [
+        (r, c)
+        for r in range(0, height - patch_size + 1, stride)
+        for c in range(0, width - patch_size + 1, stride)
+    ]
 
     for yr in sorted(by_year):
         split = _split_for_year(yr)
@@ -238,9 +243,9 @@ def process_geotiff_directory(
         if len(files) <= seq_len:
             continue
 
-        print(f"Processing {yr} ({split}, {len(files)} cycles)...")
-        frame_buf: deque[np.ndarray] = deque(maxlen=seq_len)
-        mask_buf: deque[np.ndarray] = deque(maxlen=seq_len)
+        print(f"Processing {yr} ({split}, {len(files)} cycles)...", flush=True)
+        patch_buf: deque[Dict[Tuple[int, int], np.ndarray]] = deque(maxlen=seq_len)
+        mask_buf: deque[Dict[Tuple[int, int], np.ndarray]] = deque(maxlen=seq_len)
 
         for i, (_, tif_path) in enumerate(files, start=1):
             print(f"  [{i}/{len(files)}] {tif_path.name}", flush=True)
@@ -256,12 +261,12 @@ def process_geotiff_directory(
                         "Google Drive disconnected (ENOTCONN). Run: drive.mount('/content/drive', force_remount=True)"
                     ) from err
                 print(f"[WARN] Skipping unreadable {tif_path.name}: {err}")
-                frame_buf.clear()
+                patch_buf.clear()
                 mask_buf.clear()
                 continue
             except Exception as err:
                 print(f"[WARN] Skipping unreadable {tif_path.name}: {err}")
-                frame_buf.clear()
+                patch_buf.clear()
                 mask_buf.clear()
                 continue
             finally:
@@ -275,29 +280,45 @@ def process_geotiff_directory(
                 vv = np.where(np.isfinite(dyn[0]) & (dyn[0] != -9999.0), dyn[0], np.nan).astype(np.float32)
                 vh = np.where(np.isfinite(dyn[1]) & (dyn[1] != -9999.0), dyn[1], np.nan).astype(np.float32)
             rain = np.where(np.isfinite(dyn[2]), dyn[2], 0.0).astype(np.float32)
+            del dyn
             water_mask = compute_otsu_water_mask(vh, perm_water=perm_water, slope=slope)
 
-            if len(frame_buf) == seq_len:
-                x_seq = np.stack(list(frame_buf), axis=0)
-                prev_m = mask_buf[-1]
-                for r in range(0, height - patch_size + 1, stride):
-                    for c in range(0, width - patch_size + 1, stride):
-                        x_patch = x_seq[:, :, r : r + patch_size, c : c + patch_size]
-                        if float(np.mean(np.isfinite(x_patch))) < min_valid_fraction:
-                            continue
-                        buckets[split]["X"].append(x_patch.astype(np.float16))
-                        buckets[split]["y"].append(water_mask[r : r + patch_size, c : c + patch_size][None, ...].astype(np.uint8))
-                        buckets[split]["prev_mask"].append(prev_m[r : r + patch_size, c : c + patch_size][None, ...].astype(np.uint8))
+            cur_patches: Dict[Tuple[int, int], np.ndarray] = {}
+            cur_masks: Dict[Tuple[int, int], np.ndarray] = {}
+            for r, c in grid_coords:
+                vv_p = vv[r : r + patch_size, c : c + patch_size]
+                vh_p = vh[r : r + patch_size, c : c + patch_size]
+                if float(np.mean(np.isfinite(vv_p) & np.isfinite(vh_p))) < min_valid_fraction:
+                    continue
+                wm_p = water_mask[r : r + patch_size, c : c + patch_size]
+                cur_patches[(r, c)] = np.stack(
+                    [
+                        vv_p,
+                        vh_p,
+                        wm_p.astype(np.float32),
+                        rain[r : r + patch_size, c : c + patch_size],
+                        elevation[r : r + patch_size, c : c + patch_size],
+                        perm_water[r : r + patch_size, c : c + patch_size],
+                    ],
+                    axis=0,
+                ).astype(np.float16)
+                cur_masks[(r, c)] = wm_p.astype(np.uint8)
+
+            del vv, vh, rain, water_mask
+
+            if len(patch_buf) == seq_len:
+                for coord, target_m in cur_masks.items():
+                    if all(coord in pb for pb in patch_buf):
+                        x_seq = np.stack([pb[coord] for pb in patch_buf], axis=0)
+                        buckets[split]["X"].append(x_seq)
+                        buckets[split]["y"].append(target_m[None, ...])
+                        buckets[split]["prev_mask"].append(mask_buf[-1][coord][None, ...])
                         buckets[split]["years"].append(np.int32(yr))
 
-            frame = np.stack(
-                [vv, vh, water_mask.astype(np.float32), rain, elevation, perm_water],
-                axis=0,
-            )
-            frame_buf.append(frame)
-            mask_buf.append(water_mask)
+            patch_buf.append(cur_patches)
+            mask_buf.append(cur_masks)
 
-        del frame_buf, mask_buf
+        del patch_buf, mask_buf
         gc.collect()
 
     # Compute channel stats from training patches only (no val/test leakage)
