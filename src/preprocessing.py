@@ -171,6 +171,28 @@ def build_chronological_sequences(
     return result
 
 
+def _copy_file_chunked(src: Path, dst: Path, chunk_size: int = 4 * 1024 * 1024) -> None:
+    """Copy file in 4 MB chunks to avoid kernel os.sendfile() crashes on Google Drive FUSE."""
+    with open(src, "rb") as fsrc, open(dst, "wb") as fdst:
+        while True:
+            buf = fsrc.read(chunk_size)
+            if not buf:
+                break
+            fdst.write(buf)
+
+
+def _try_remount_colab_drive() -> bool:
+    """Attempt to remount Google Drive in Colab after a FUSE ENOTCONN drop."""
+    try:
+        from google.colab import drive  # type: ignore
+
+        print("[WARN] Google Drive disconnected; attempting force_remount...", flush=True)
+        drive.mount("/content/drive", force_remount=True)
+        return True
+    except Exception:
+        return False
+
+
 def process_geotiff_directory(
     raw_dir: str | Path,
     out_dir: str | Path,
@@ -266,12 +288,16 @@ def process_geotiff_directory(
             print(f"  [{i}/{len(files)}] {tif_path.name}", flush=True)
             tmp_tif = Path(tempfile.gettempdir()) / "tonlesap_cur_cycle.tif"
             try:
-                # Sequential copy avoids Google Drive FUSE random-seek disconnects
-                shutil.copyfile(tif_path, tmp_tif)
+                _copy_file_chunked(tif_path, tmp_tif)
                 with rasterio.open(tmp_tif) as src:
                     dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
             except OSError as err:
                 if getattr(err, "errno", None) == errno.ENOTCONN:
+                    if _try_remount_colab_drive():
+                        print(f"[WARN] Skipping {tif_path.name} after Drive remount.", flush=True)
+                        patch_buf.clear()
+                        mask_buf.clear()
+                        continue
                     raise OSError(
                         "Google Drive disconnected (ENOTCONN). Run: drive.mount('/content/drive', force_remount=True)"
                     ) from err
