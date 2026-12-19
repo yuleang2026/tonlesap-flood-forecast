@@ -232,12 +232,19 @@ def process_geotiff_directory(
         if len(files) <= seq_len:
             continue
 
+        print(f"Processing {yr} ({split}, {len(files)} cycles)...")
         frame_buf: deque[np.ndarray] = deque(maxlen=seq_len)
         mask_buf: deque[np.ndarray] = deque(maxlen=seq_len)
 
         for _, tif_path in files:
-            with rasterio.open(tif_path) as src:
-                dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
+            try:
+                with rasterio.open(tif_path) as src:
+                    dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
+            except Exception as err:
+                print(f"[WARN] Skipping unreadable {tif_path.name}: {err}")
+                frame_buf.clear()
+                mask_buf.clear()
+                continue
 
             vv = speckle_filter_median(dyn[0])
             vh = speckle_filter_median(dyn[1])
