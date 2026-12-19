@@ -29,11 +29,12 @@ class FloodSequenceDataset(Dataset):
     ) -> None:
         if npz_path is not None:
             data = np.load(npz_path)
-            self.x = data["X"].astype(np.float32)
+            # Keep X in native dtype (e.g. float16) in RAM; cast per-sample in __getitem__
+            self.x = data["X"]
             self.y = data["y"].astype(np.float32)
             self.prev_mask = data["prev_mask"].astype(np.uint8)
         elif x_array is not None and y_array is not None:
-            self.x = x_array.astype(np.float32)
+            self.x = x_array
             self.y = y_array.astype(np.float32)
             self.prev_mask = (
                 prev_mask_array.astype(np.uint8)
@@ -52,9 +53,9 @@ class FloodSequenceDataset(Dataset):
         return len(self.x)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_sample = self.x[idx]              # (T, C, H, W)
-        y_sample = self.y[idx]              # (1, H, W)
-        prev_sample = self.prev_mask[idx]   # (1, H, W)
+        x_sample = self.x[idx].astype(np.float32)  # (T, C, H, W)
+        y_sample = self.y[idx]                     # (1, H, W)
+        prev_sample = self.prev_mask[idx]          # (1, H, W)
 
         if self.augment:
             k_rot = int(np.random.randint(0, 4))
