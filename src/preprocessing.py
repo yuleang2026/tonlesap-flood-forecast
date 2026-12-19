@@ -246,17 +246,17 @@ def process_geotiff_directory(
             return "test"
         return None
 
-    # ponytail: extract strided patches immediately per cycle (float16) instead of buffering
-    # full 30m frames in RAM; keeps peak Colab RAM around ~1.8 GB instead of >12 GB.
-    buckets: Dict[str, Dict[str, List[np.ndarray]]] = {
-        s: {"X": [], "y": [], "prev_mask": [], "years": []} for s in ("train", "val", "test")
-    }
+    # ponytail: 2-pass streaming (Pass 1 caches each uncached year with <2 GB RAM;
+    # Pass 2 computes train stats & normalizes 1 year at a time in float16 so 8 years fit in 12 GB RAM).
     grid_coords = [
         (r, c)
         for r in range(0, height - patch_size + 1, stride)
         for c in range(0, width - patch_size + 1, stride)
     ]
 
+    split_years: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+
+    # Pass 1: Process and cache only years that do not yet have _cache_YYYY.npz
     for yr in sorted(by_year):
         split = _split_for_year(yr)
         if split is None:
@@ -265,15 +265,10 @@ def process_geotiff_directory(
         if len(files) <= seq_len:
             continue
 
+        split_years[split].append(yr)
         year_cache = out_path / f"_cache_{yr}.npz"
         if year_cache.exists():
-            print(f"Loading cached {yr} ({split}) from {year_cache.name}...", flush=True)
-            cached = np.load(year_cache)
-            if len(cached["X"]) > 0:
-                buckets[split]["X"].extend(list(cached["X"]))
-                buckets[split]["y"].extend(list(cached["y"]))
-                buckets[split]["prev_mask"].extend(list(cached["prev_mask"]))
-                buckets[split]["years"].extend(list(cached["years"]))
+            print(f"Found cached {yr} ({split}) -> {year_cache.name}", flush=True)
             continue
 
         print(f"Processing {yr} ({split}, {len(files)} cycles)...", flush=True)
@@ -369,44 +364,66 @@ def process_geotiff_directory(
                 years=np.asarray(yr_years, dtype=np.int32),
             )
             shutil.move(str(tmp_cache), str(year_cache))
-            buckets[split]["X"].extend(yr_x)
-            buckets[split]["y"].extend(yr_y)
-            buckets[split]["prev_mask"].extend(yr_prev)
-            buckets[split]["years"].extend(yr_years)
 
         del patch_buf, mask_buf, yr_x, yr_y, yr_prev, yr_years
         gc.collect()
 
-    # Compute channel stats from training patches only (no val/test leakage)
+    # Pass 2a: Compute channel stats from training year caches (one year in RAM at a time)
     mean = std = None
-    if buckets["train"]["X"]:
-        n_ch = buckets["train"]["X"][0].shape[1]
-        ch_sum = np.zeros(n_ch, dtype=np.float64)
-        ch_sq = np.zeros(n_ch, dtype=np.float64)
-        ch_cnt = np.zeros(n_ch, dtype=np.int64)
-        for xp in buckets["train"]["X"]:
-            xp32 = xp.astype(np.float32)
-            valid = np.isfinite(xp32)
-            xp_zero = np.where(valid, xp32, 0.0)
-            ch_sum += xp_zero.sum(axis=(0, 2, 3))
-            ch_sq += (xp_zero ** 2).sum(axis=(0, 2, 3))
-            ch_cnt += valid.sum(axis=(0, 2, 3))
+    ch_sum = ch_sq = ch_cnt = None
+    for yr in split_years["train"]:
+        year_cache = out_path / f"_cache_{yr}.npz"
+        if not year_cache.exists():
+            continue
+        cached = np.load(year_cache)
+        x_yr = cached["X"].astype(np.float32)
+        if len(x_yr) > 0:
+            n_ch = x_yr.shape[2]
+            if ch_sum is None:
+                ch_sum = np.zeros(n_ch, dtype=np.float64)
+                ch_sq = np.zeros(n_ch, dtype=np.float64)
+                ch_cnt = np.zeros(n_ch, dtype=np.int64)
+            valid = np.isfinite(x_yr)
+            x_zero = np.where(valid, x_yr, 0.0)
+            ch_sum += x_zero.sum(axis=(0, 1, 3, 4))
+            ch_sq += (x_zero ** 2).sum(axis=(0, 1, 3, 4))
+            ch_cnt += valid.sum(axis=(0, 1, 3, 4))
+        del cached, x_yr
+        gc.collect()
+
+    if ch_sum is not None and ch_cnt is not None:
+        n_ch = len(ch_sum)
         mean_1d = ch_sum / np.maximum(ch_cnt, 1)
         var_1d = np.maximum(ch_sq / np.maximum(ch_cnt, 1) - mean_1d ** 2, 1e-12)
         mean = mean_1d.reshape(1, 1, n_ch, 1, 1).astype(np.float32)
         std = np.sqrt(var_1d).reshape(1, 1, n_ch, 1, 1).astype(np.float32)
 
+    # Pass 2b: Normalize each year individually in float16 and concatenate into final split .npz
     saved_paths: Dict[str, Path] = {}
-    for split_name, data in buckets.items():
-        if data["X"]:
-            x_arr = np.stack(data["X"], axis=0).astype(np.float32)
-            if mean is not None and std is not None:
-                x_arr = apply_channel_stats(x_arr, mean, std)
+    for split_name in ("train", "val", "test"):
+        xs, ys, prevs, yrs_list = [], [], [], []
+        for yr in split_years[split_name]:
+            year_cache = out_path / f"_cache_{yr}.npz"
+            if not year_cache.exists():
+                continue
+            cached = np.load(year_cache)
+            if len(cached["X"]) > 0:
+                x_yr = cached["X"].astype(np.float32)
+                if mean is not None and std is not None:
+                    x_yr = apply_channel_stats(x_yr, mean, std)
+                xs.append(x_yr.astype(np.float16))
+                ys.append(cached["y"].astype(np.float32))
+                prevs.append(cached["prev_mask"].astype(np.uint8))
+                yrs_list.append(cached["years"].astype(np.int32))
+            del cached
+            gc.collect()
+
+        if xs:
             payload = {
-                "X": x_arr.astype(np.float16),
-                "y": np.stack(data["y"], axis=0).astype(np.float32),
-                "prev_mask": np.stack(data["prev_mask"], axis=0).astype(np.uint8),
-                "years": np.asarray(data["years"], dtype=np.int32),
+                "X": np.concatenate(xs, axis=0),
+                "y": np.concatenate(ys, axis=0),
+                "prev_mask": np.concatenate(prevs, axis=0),
+                "years": np.concatenate(yrs_list, axis=0),
             }
         else:
             payload = {
@@ -415,11 +432,15 @@ def process_geotiff_directory(
                 "prev_mask": np.empty((0, 1, patch_size, patch_size), dtype=np.uint8),
                 "years": np.empty((0,), dtype=np.int32),
             }
+        del xs, ys, prevs, yrs_list
+        gc.collect()
+
         target_file = out_path / f"{split_name}.npz"
         tmp_npz = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}.npz"
         np.savez_compressed(tmp_npz, **payload)
         shutil.move(str(tmp_npz), str(target_file))
         saved_paths[split_name] = target_file
+        print(f"Saved {split_name}.npz -> X: {payload['X'].shape}", flush=True)
         del payload
         gc.collect()
 
