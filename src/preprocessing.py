@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
+import errno
 import gc
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -241,14 +244,29 @@ def process_geotiff_directory(
 
         for i, (_, tif_path) in enumerate(files, start=1):
             print(f"  [{i}/{len(files)}] {tif_path.name}", flush=True)
+            tmp_tif = Path(tempfile.gettempdir()) / "tonlesap_cur_cycle.tif"
             try:
-                with rasterio.open(tif_path) as src:
+                # Sequential copy avoids Google Drive FUSE random-seek disconnects
+                shutil.copyfile(tif_path, tmp_tif)
+                with rasterio.open(tmp_tif) as src:
                     dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
+            except OSError as err:
+                if getattr(err, "errno", None) == errno.ENOTCONN:
+                    raise OSError(
+                        "Google Drive disconnected (ENOTCONN). Run: drive.mount('/content/drive', force_remount=True)"
+                    ) from err
+                print(f"[WARN] Skipping unreadable {tif_path.name}: {err}")
+                frame_buf.clear()
+                mask_buf.clear()
+                continue
             except Exception as err:
                 print(f"[WARN] Skipping unreadable {tif_path.name}: {err}")
                 frame_buf.clear()
                 mask_buf.clear()
                 continue
+            finally:
+                if tmp_tif.exists():
+                    tmp_tif.unlink()
 
             if apply_speckle_filter:
                 vv = speckle_filter_median(dyn[0])
@@ -321,7 +339,9 @@ def process_geotiff_directory(
                 "years": np.empty((0,), dtype=np.int32),
             }
         target_file = out_path / f"{split_name}.npz"
-        np.savez_compressed(target_file, **payload)
+        tmp_npz = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}.npz"
+        np.savez_compressed(tmp_npz, **payload)
+        shutil.move(str(tmp_npz), str(target_file))
         saved_paths[split_name] = target_file
         del payload
         gc.collect()
