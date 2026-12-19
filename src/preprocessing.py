@@ -243,7 +243,22 @@ def process_geotiff_directory(
         if len(files) <= seq_len:
             continue
 
+        year_cache = out_path / f"_cache_{yr}.npz"
+        if year_cache.exists():
+            print(f"Loading cached {yr} ({split}) from {year_cache.name}...", flush=True)
+            cached = np.load(year_cache)
+            if len(cached["X"]) > 0:
+                buckets[split]["X"].extend(list(cached["X"]))
+                buckets[split]["y"].extend(list(cached["y"]))
+                buckets[split]["prev_mask"].extend(list(cached["prev_mask"]))
+                buckets[split]["years"].extend(list(cached["years"]))
+            continue
+
         print(f"Processing {yr} ({split}, {len(files)} cycles)...", flush=True)
+        yr_x: List[np.ndarray] = []
+        yr_y: List[np.ndarray] = []
+        yr_prev: List[np.ndarray] = []
+        yr_years: List[np.int32] = []
         patch_buf: deque[Dict[Tuple[int, int], np.ndarray]] = deque(maxlen=seq_len)
         mask_buf: deque[Dict[Tuple[int, int], np.ndarray]] = deque(maxlen=seq_len)
 
@@ -310,15 +325,30 @@ def process_geotiff_directory(
                 for coord, target_m in cur_masks.items():
                     if all(coord in pb for pb in patch_buf):
                         x_seq = np.stack([pb[coord] for pb in patch_buf], axis=0)
-                        buckets[split]["X"].append(x_seq)
-                        buckets[split]["y"].append(target_m[None, ...])
-                        buckets[split]["prev_mask"].append(mask_buf[-1][coord][None, ...])
-                        buckets[split]["years"].append(np.int32(yr))
+                        yr_x.append(x_seq)
+                        yr_y.append(target_m[None, ...])
+                        yr_prev.append(mask_buf[-1][coord][None, ...])
+                        yr_years.append(np.int32(yr))
 
             patch_buf.append(cur_patches)
             mask_buf.append(cur_masks)
 
-        del patch_buf, mask_buf
+        if yr_x:
+            tmp_cache = Path(tempfile.gettempdir()) / f"tonlesap_cache_{yr}.npz"
+            np.savez_compressed(
+                tmp_cache,
+                X=np.stack(yr_x, axis=0),
+                y=np.stack(yr_y, axis=0),
+                prev_mask=np.stack(yr_prev, axis=0),
+                years=np.asarray(yr_years, dtype=np.int32),
+            )
+            shutil.move(str(tmp_cache), str(year_cache))
+            buckets[split]["X"].extend(yr_x)
+            buckets[split]["y"].extend(yr_y)
+            buckets[split]["prev_mask"].extend(yr_prev)
+            buckets[split]["years"].extend(yr_years)
+
+        del patch_buf, mask_buf, yr_x, yr_y, yr_prev, yr_years
         gc.collect()
 
     # Compute channel stats from training patches only (no val/test leakage)
