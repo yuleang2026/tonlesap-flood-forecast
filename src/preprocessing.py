@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
+import gc
 from pathlib import Path
 import re
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import median_filter
@@ -169,9 +171,13 @@ def process_geotiff_directory(
     out_dir: str | Path,
     seq_len: int = 3,
     patch_size: int = 128,
-    stride: int = 128,
+    stride: int = 512,
+    min_valid_fraction: float = 0.85,
+    train_years: Tuple[int, int] = (2018, 2022),
+    val_years: Tuple[int, int] = (2023, 2023),
+    test_years: Tuple[int, int] = (2024, 2025),
 ) -> Dict[str, Path]:
-    """Read GEE-exported GeoTIFFs from raw_dir and save train/val/test .npz splits to out_dir."""
+    """Stream GEE GeoTIFFs year-by-year with bounded RAM and save train/val/test .npz splits."""
     try:
         import rasterio
     except ImportError as exc:
@@ -188,50 +194,121 @@ def process_geotiff_directory(
     with rasterio.open(static_file) as src:
         static_arr = src.read().astype(np.float32)  # (3, H, W): elevation, slope, perm_water
     elevation, slope, perm_water = static_arr[0], static_arr[1], static_arr[2]
+    height, width = elevation.shape
 
-    cycle_files = sorted(raw_path.glob("cycle_*.tif"))
-    if not cycle_files:
-        raise FileNotFoundError(f"No cycle_*.tif files found in {raw_path}")
-
-    frames: List[np.ndarray] = []
-    masks: List[np.ndarray] = []
-    years: List[int] = []
-
-    date_pattern = re.compile(r"cycle_(\d{4})-\d{2}-\d{2}\.tif$")
-    for tif_path in cycle_files:
+    date_pattern = re.compile(r"cycle_(\d{4}-\d{2}-\d{2})\.tif$")
+    by_year: Dict[int, List[Tuple[str, Path]]] = {}
+    for tif_path in sorted(raw_path.glob("cycle_*.tif")):
         match = date_pattern.search(tif_path.name)
         if not match:
             continue
-        yr = int(match.group(1))
-        with rasterio.open(tif_path) as src:
-            dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
+        date_str = match.group(1)
+        yr = int(date_str[:4])
+        by_year.setdefault(yr, []).append((date_str, tif_path))
 
-        vv = speckle_filter_median(dyn[0])
-        vh = speckle_filter_median(dyn[1])
-        rain = np.where(np.isfinite(dyn[2]), dyn[2], 0.0).astype(np.float32)
-        water_mask = compute_otsu_water_mask(vh, perm_water=perm_water, slope=slope)
+    if not by_year:
+        raise FileNotFoundError(f"No cycle_*.tif files found in {raw_path}")
 
-        # Channels: [VV, VH, water_mask, rain_sum, elevation, perm_water]
-        frame = np.stack(
-            [vv, vh, water_mask.astype(np.float32), rain, elevation, perm_water],
-            axis=0,
-        )
-        frames.append(frame)
-        masks.append(water_mask)
-        years.append(yr)
+    def _split_for_year(yr: int) -> Optional[str]:
+        if train_years[0] <= yr <= train_years[1]:
+            return "train"
+        if val_years[0] <= yr <= val_years[1]:
+            return "val"
+        if test_years[0] <= yr <= test_years[1]:
+            return "test"
+        return None
 
-    splits = build_chronological_sequences(
-        frames=np.stack(frames, axis=0),
-        masks=np.stack(masks, axis=0),
-        years=years,
-        seq_len=seq_len,
-        patch_size=patch_size,
-        stride=stride,
-    )
+    # ponytail: stream one year at a time with a rolling seq_len buffer and float16 patches
+    # so 30m basin-scale stacks fit in Colab 12 GB RAM (upgrade to Zarr/HDF5 if stride=128 needed).
+    buckets: Dict[str, Dict[str, List[np.ndarray]]] = {
+        s: {"X": [], "y": [], "prev_mask": [], "years": []} for s in ("train", "val", "test")
+    }
+
+    for yr in sorted(by_year):
+        split = _split_for_year(yr)
+        if split is None:
+            continue
+        files = sorted(by_year[yr], key=lambda item: item[0])
+        if len(files) <= seq_len:
+            continue
+
+        frame_buf: deque[np.ndarray] = deque(maxlen=seq_len)
+        mask_buf: deque[np.ndarray] = deque(maxlen=seq_len)
+
+        for _, tif_path in files:
+            with rasterio.open(tif_path) as src:
+                dyn = src.read().astype(np.float32)  # (3, H, W): VV, VH, rain_sum
+
+            vv = speckle_filter_median(dyn[0])
+            vh = speckle_filter_median(dyn[1])
+            rain = np.where(np.isfinite(dyn[2]), dyn[2], 0.0).astype(np.float32)
+            water_mask = compute_otsu_water_mask(vh, perm_water=perm_water, slope=slope)
+
+            if len(frame_buf) == seq_len:
+                x_seq = np.stack(list(frame_buf), axis=0)
+                prev_m = mask_buf[-1]
+                for r in range(0, height - patch_size + 1, stride):
+                    for c in range(0, width - patch_size + 1, stride):
+                        x_patch = x_seq[:, :, r : r + patch_size, c : c + patch_size]
+                        if float(np.mean(np.isfinite(x_patch))) < min_valid_fraction:
+                            continue
+                        buckets[split]["X"].append(x_patch.astype(np.float16))
+                        buckets[split]["y"].append(water_mask[r : r + patch_size, c : c + patch_size][None, ...].astype(np.uint8))
+                        buckets[split]["prev_mask"].append(prev_m[r : r + patch_size, c : c + patch_size][None, ...].astype(np.uint8))
+                        buckets[split]["years"].append(np.int32(yr))
+
+            frame = np.stack(
+                [vv, vh, water_mask.astype(np.float32), rain, elevation, perm_water],
+                axis=0,
+            )
+            frame_buf.append(frame)
+            mask_buf.append(water_mask)
+
+        del frame_buf, mask_buf
+        gc.collect()
+
+    # Compute channel stats from training patches only (no val/test leakage)
+    mean = std = None
+    if buckets["train"]["X"]:
+        n_ch = buckets["train"]["X"][0].shape[1]
+        ch_sum = np.zeros(n_ch, dtype=np.float64)
+        ch_sq = np.zeros(n_ch, dtype=np.float64)
+        ch_cnt = np.zeros(n_ch, dtype=np.int64)
+        for xp in buckets["train"]["X"]:
+            xp32 = xp.astype(np.float32)
+            valid = np.isfinite(xp32)
+            xp_zero = np.where(valid, xp32, 0.0)
+            ch_sum += xp_zero.sum(axis=(0, 2, 3))
+            ch_sq += (xp_zero ** 2).sum(axis=(0, 2, 3))
+            ch_cnt += valid.sum(axis=(0, 2, 3))
+        mean_1d = ch_sum / np.maximum(ch_cnt, 1)
+        var_1d = np.maximum(ch_sq / np.maximum(ch_cnt, 1) - mean_1d ** 2, 1e-12)
+        mean = mean_1d.reshape(1, 1, n_ch, 1, 1).astype(np.float32)
+        std = np.sqrt(var_1d).reshape(1, 1, n_ch, 1, 1).astype(np.float32)
 
     saved_paths: Dict[str, Path] = {}
-    for split_name, payload in splits.items():
+    for split_name, data in buckets.items():
+        if data["X"]:
+            x_arr = np.stack(data["X"], axis=0).astype(np.float32)
+            if mean is not None and std is not None:
+                x_arr = apply_channel_stats(x_arr, mean, std)
+            payload = {
+                "X": x_arr.astype(np.float16),
+                "y": np.stack(data["y"], axis=0).astype(np.float32),
+                "prev_mask": np.stack(data["prev_mask"], axis=0).astype(np.uint8),
+                "years": np.asarray(data["years"], dtype=np.int32),
+            }
+        else:
+            payload = {
+                "X": np.empty((0, seq_len, 6, patch_size, patch_size), dtype=np.float16),
+                "y": np.empty((0, 1, patch_size, patch_size), dtype=np.float32),
+                "prev_mask": np.empty((0, 1, patch_size, patch_size), dtype=np.uint8),
+                "years": np.empty((0,), dtype=np.int32),
+            }
         target_file = out_path / f"{split_name}.npz"
         np.savez_compressed(target_file, **payload)
         saved_paths[split_name] = target_file
+        del payload
+        gc.collect()
+
     return saved_paths
