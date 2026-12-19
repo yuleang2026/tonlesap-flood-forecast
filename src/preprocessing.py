@@ -398,50 +398,69 @@ def process_geotiff_directory(
         mean = mean_1d.reshape(1, 1, n_ch, 1, 1).astype(np.float32)
         std = np.sqrt(var_1d).reshape(1, 1, n_ch, 1, 1).astype(np.float32)
 
-    # Pass 2b: Normalize each year individually in float16 and concatenate into final split .npz
+    # Pass 2b: Normalize each year into a disk-backed memmap so train.npz never OOMs Colab RAM
     saved_paths: Dict[str, Path] = {}
-    for split_name in ("train", "val", "test"):
-        xs, ys, prevs, yrs_list = [], [], [], []
+    for split_name in ("val", "test", "train"):
+        split_caches: List[Tuple[int, Path, int, Tuple[int, int, int, int]]] = []
+        total_n = 0
+        sample_shape: Optional[Tuple[int, int, int, int]] = None
+
         for yr in split_years[split_name]:
             year_cache = out_path / f"_cache_{yr}.npz"
             if not year_cache.exists():
                 continue
-            cached = np.load(year_cache)
-            if len(cached["X"]) > 0:
-                x_yr = cached["X"].astype(np.float32)
-                if mean is not None and std is not None:
-                    x_yr = apply_channel_stats(x_yr, mean, std)
-                xs.append(x_yr.astype(np.float16))
-                ys.append(cached["y"].astype(np.float32))
-                prevs.append(cached["prev_mask"].astype(np.uint8))
-                yrs_list.append(cached["years"].astype(np.int32))
-            del cached
-            gc.collect()
+            with np.load(year_cache) as cached:
+                n_yr = int(cached["y"].shape[0])
+                if n_yr > 0:
+                    if sample_shape is None:
+                        sample_shape = tuple(int(d) for d in cached["X"].shape[1:])  # (T, C, H, W)
+                    split_caches.append((yr, year_cache, n_yr, sample_shape))
+                    total_n += n_yr
 
-        if xs:
-            payload = {
-                "X": np.concatenate(xs, axis=0),
-                "y": np.concatenate(ys, axis=0),
-                "prev_mask": np.concatenate(prevs, axis=0),
-                "years": np.concatenate(yrs_list, axis=0),
-            }
-        else:
+        target_file = out_path / f"{split_name}.npz"
+        if total_n == 0 or sample_shape is None:
             payload = {
                 "X": np.empty((0, seq_len, 6, patch_size, patch_size), dtype=np.float16),
                 "y": np.empty((0, 1, patch_size, patch_size), dtype=np.float32),
                 "prev_mask": np.empty((0, 1, patch_size, patch_size), dtype=np.uint8),
                 "years": np.empty((0,), dtype=np.int32),
             }
-        del xs, ys, prevs, yrs_list
-        gc.collect()
+            tmp_npz = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}.npz"
+            np.savez_compressed(tmp_npz, **payload)
+            shutil.move(str(tmp_npz), str(target_file))
+            saved_paths[split_name] = target_file
+            continue
 
-        target_file = out_path / f"{split_name}.npz"
+        t_dim, c_dim, h_dim, w_dim = sample_shape
+        mm_x_path = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}_X.dat"
+        mm_x = np.memmap(mm_x_path, dtype=np.float16, mode="w+", shape=(total_n, t_dim, c_dim, h_dim, w_dim))
+        y_out = np.empty((total_n, 1, h_dim, w_dim), dtype=np.float32)
+        prev_out = np.empty((total_n, 1, h_dim, w_dim), dtype=np.uint8)
+        yrs_out = np.empty((total_n,), dtype=np.int32)
+
+        offset = 0
+        for _, year_cache, n_yr, _ in split_caches:
+            with np.load(year_cache) as cached:
+                x_yr = cached["X"].astype(np.float32)
+                if mean is not None and std is not None:
+                    x_yr = apply_channel_stats(x_yr, mean, std)
+                mm_x[offset : offset + n_yr] = x_yr.astype(np.float16)
+                y_out[offset : offset + n_yr] = cached["y"].astype(np.float32)
+                prev_out[offset : offset + n_yr] = cached["prev_mask"].astype(np.uint8)
+                yrs_out[offset : offset + n_yr] = cached["years"].astype(np.int32)
+                del x_yr
+            offset += n_yr
+            mm_x.flush()
+            gc.collect()
+
         tmp_npz = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}.npz"
-        np.savez_compressed(tmp_npz, **payload)
+        np.savez_compressed(tmp_npz, X=mm_x, y=y_out, prev_mask=prev_out, years=yrs_out)
+        del mm_x, y_out, prev_out, yrs_out
+        if mm_x_path.exists():
+            mm_x_path.unlink()
         shutil.move(str(tmp_npz), str(target_file))
         saved_paths[split_name] = target_file
-        print(f"Saved {split_name}.npz -> X: {payload['X'].shape}", flush=True)
-        del payload
+        print(f"Saved {split_name}.npz -> N={total_n}", flush=True)
         gc.collect()
 
     return saved_paths
