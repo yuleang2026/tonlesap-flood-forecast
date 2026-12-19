@@ -368,27 +368,31 @@ def process_geotiff_directory(
         del patch_buf, mask_buf, yr_x, yr_y, yr_prev, yr_years
         gc.collect()
 
-    # Pass 2a: Compute channel stats from training year caches (one year in RAM at a time)
+    # Pass 2a: Compute channel stats from training year caches in small chunks (<0.5 GB RAM)
     mean = std = None
     ch_sum = ch_sq = ch_cnt = None
+    chunk_sz = 256
     for yr in split_years["train"]:
         year_cache = out_path / f"_cache_{yr}.npz"
         if not year_cache.exists():
             continue
-        cached = np.load(year_cache)
-        x_yr = cached["X"].astype(np.float32)
-        if len(x_yr) > 0:
-            n_ch = x_yr.shape[2]
-            if ch_sum is None:
-                ch_sum = np.zeros(n_ch, dtype=np.float64)
-                ch_sq = np.zeros(n_ch, dtype=np.float64)
-                ch_cnt = np.zeros(n_ch, dtype=np.int64)
-            valid = np.isfinite(x_yr)
-            x_zero = np.where(valid, x_yr, 0.0)
-            ch_sum += x_zero.sum(axis=(0, 1, 3, 4))
-            ch_sq += (x_zero ** 2).sum(axis=(0, 1, 3, 4))
-            ch_cnt += valid.sum(axis=(0, 1, 3, 4))
-        del cached, x_yr
+        with np.load(year_cache) as cached:
+            x_raw = cached["X"]
+            n_yr = len(x_raw)
+            if n_yr > 0:
+                n_ch = x_raw.shape[2]
+                if ch_sum is None:
+                    ch_sum = np.zeros(n_ch, dtype=np.float64)
+                    ch_sq = np.zeros(n_ch, dtype=np.float64)
+                    ch_cnt = np.zeros(n_ch, dtype=np.int64)
+                for s in range(0, n_yr, chunk_sz):
+                    x_b = x_raw[s : s + chunk_sz].astype(np.float32)
+                    valid = np.isfinite(x_b)
+                    x_zero = np.where(valid, x_b, 0.0)
+                    ch_sum += x_zero.sum(axis=(0, 1, 3, 4))
+                    ch_sq += (x_zero ** 2).sum(axis=(0, 1, 3, 4))
+                    ch_cnt += valid.sum(axis=(0, 1, 3, 4))
+                    del x_b, valid, x_zero
         gc.collect()
 
     if ch_sum is not None and ch_cnt is not None:
@@ -441,20 +445,25 @@ def process_geotiff_directory(
         offset = 0
         for _, year_cache, n_yr, _ in split_caches:
             with np.load(year_cache) as cached:
-                x_yr = cached["X"].astype(np.float32)
-                if mean is not None and std is not None:
-                    x_yr = apply_channel_stats(x_yr, mean, std)
-                mm_x[offset : offset + n_yr] = x_yr.astype(np.float16)
+                x_raw = cached["X"]
+                for s in range(0, n_yr, chunk_sz):
+                    e = min(s + chunk_sz, n_yr)
+                    x_b = x_raw[s:e].astype(np.float32)
+                    if mean is not None and std is not None:
+                        x_b = apply_channel_stats(x_b, mean, std)
+                    mm_x[offset + s : offset + e] = x_b.astype(np.float16)
+                    del x_b
                 y_out[offset : offset + n_yr] = cached["y"].astype(np.float32)
                 prev_out[offset : offset + n_yr] = cached["prev_mask"].astype(np.uint8)
                 yrs_out[offset : offset + n_yr] = cached["years"].astype(np.int32)
-                del x_yr
             offset += n_yr
             mm_x.flush()
             gc.collect()
 
         tmp_npz = Path(tempfile.gettempdir()) / f"tonlesap_{split_name}.npz"
-        np.savez_compressed(tmp_npz, X=mm_x, y=y_out, prev_mask=prev_out, years=yrs_out)
+        # Use uncompressed savez for large splits to avoid zlib allocating a full RAM copy
+        save_fn = np.savez if total_n > 2000 else np.savez_compressed
+        save_fn(tmp_npz, X=mm_x, y=y_out, prev_mask=prev_out, years=yrs_out)
         del mm_x, y_out, prev_out, yrs_out
         if mm_x_path.exists():
             mm_x_path.unlink()
