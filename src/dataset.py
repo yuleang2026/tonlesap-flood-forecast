@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 from typing import Literal, Optional, Tuple
+import zipfile
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+
+
+def _open_npz_mmap(npz_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract .npy arrays from an .npz archive to temp SSD once and memory-map them."""
+    cache_dir = Path(tempfile.gettempdir()) / f"tonlesap_mmap_{npz_path.stem}"
+    x_file, y_file, p_file = cache_dir / "X.npy", cache_dir / "y.npy", cache_dir / "prev_mask.npy"
+    if not (x_file.exists() and y_file.exists() and p_file.exists()):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(npz_path, "r") as zf:
+            for member in ("X.npy", "y.npy", "prev_mask.npy"):
+                zf.extract(member, path=cache_dir)
+    return (
+        np.load(x_file, mmap_mode="r"),
+        np.load(y_file, mmap_mode="r"),
+        np.load(p_file, mmap_mode="r"),
+    )
 
 
 class FloodSequenceDataset(Dataset):
@@ -28,11 +46,7 @@ class FloodSequenceDataset(Dataset):
         augment: bool = False,
     ) -> None:
         if npz_path is not None:
-            data = np.load(npz_path)
-            # Keep X in native dtype (e.g. float16) in RAM; cast per-sample in __getitem__
-            self.x = data["X"]
-            self.y = data["y"].astype(np.float32)
-            self.prev_mask = data["prev_mask"].astype(np.uint8)
+            self.x, self.y, self.prev_mask = _open_npz_mmap(Path(npz_path))
         elif x_array is not None and y_array is not None:
             self.x = x_array
             self.y = y_array.astype(np.float32)
@@ -53,9 +67,9 @@ class FloodSequenceDataset(Dataset):
         return len(self.x)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_sample = self.x[idx].astype(np.float32)  # (T, C, H, W)
-        y_sample = self.y[idx]                     # (1, H, W)
-        prev_sample = self.prev_mask[idx]          # (1, H, W)
+        x_sample = np.array(self.x[idx], dtype=np.float32, copy=True)       # (T, C, H, W)
+        y_sample = np.array(self.y[idx], dtype=np.float32, copy=True)       # (1, H, W)
+        prev_sample = np.array(self.prev_mask[idx], dtype=np.uint8, copy=True)  # (1, H, W)
 
         if self.augment:
             k_rot = int(np.random.randint(0, 4))
