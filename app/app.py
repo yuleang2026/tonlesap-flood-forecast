@@ -19,6 +19,15 @@ st.title("Tonle Sap & Lower Mekong — Next-Cycle Flood Forecast Viewer")
 
 pred_path = ROOT / "data" / "processed" / "test_predictions.npz"
 if not pred_path.exists():
+    pred_path = next(
+        (
+            Path(f"{d}:/My Drive/tonlesap_flood_processed/test_predictions.npz")
+            for d in "DEFGHIJKLMNOPQRSTUVWXYZ"
+            if Path(f"{d}:/My Drive/tonlesap_flood_processed/test_predictions.npz").exists()
+        ),
+        pred_path,
+    )
+if not pred_path.exists():
     st.info(
         "No predictions found at `data/processed/test_predictions.npz` yet. "
         "Run notebooks `01_preprocessing.ipynb` through `04_eval_and_maps.ipynb` first."
